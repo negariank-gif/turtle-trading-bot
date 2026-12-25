@@ -81,6 +81,20 @@ def open_interest(ccy):
     return change, funding
 
 
+def buy_pressure(ccy):
+    """سهم خرید عجله‌ای از حجم آخرین روز بسته‌شده (صرافی Binance)"""
+    try:
+        r = requests.get("https://data-api.binance.vision/api/v3/klines",
+                         params={"symbol": f"{ccy}USDT", "interval": "1d",
+                                 "limit": 3}, timeout=15)
+        r.raise_for_status()
+        now = time.time() * 1000
+        last = [k for k in r.json() if k[6] < now][-1]
+        return float(last[9]) / float(last[5]) * 100
+    except Exception:
+        return None
+
+
 def news(query):
     try:
         r = requests.get(
@@ -89,7 +103,7 @@ def news(query):
                     "gl": "US", "ceid": "US:en"},
             timeout=15)
         r.raise_for_status()
-        items = ET.fromstring(r.content).findall(".//item")[:3]
+        items = ET.fromstring(r.content).findall(".//item")[:2]
         return [i.findtext("title", "") for i in items]
     except Exception:
         return ["(خبر دریافت نشد)"]
@@ -109,6 +123,8 @@ def analyze(ticker, name, ccy, query):
     vol = float(df["Volume"].iloc[-1]) / avg_vol if avg_vol else None
 
     action = False
+    change = funding = None
+    week = (last_close / float(close.iloc[-8]) - 1) * 100
     lines = [f"{name}  |  قیمت: {live:,.6g}"]
 
     if ticker in HOLDINGS:
@@ -143,10 +159,9 @@ def analyze(ticker, name, ccy, query):
         if change is None:
             lines.append("اوپن اینترست: در دسترس نیست")
         else:
-            price_change = (last_close / float(close.iloc[-8]) - 1) * 100
-            if price_change > 0 and change > 0:
+            if week > 0 and change > 0:
                 note = "✅ ورود پول به قراردادها"
-            elif price_change > 0:
+            elif week > 0:
                 note = "⚠️ رشد بدون پشتوانه قوی"
             elif change > 0:
                 note = "⚠️ ریزش همراه با قراردادهای تازه"
@@ -159,9 +174,33 @@ def analyze(ticker, name, ccy, query):
             warn = " ⚠️ غیرعادی" if abs(funding) > 0.05 else ""
             lines.append(f"فاندینگ: {funding:.3f}%{warn}")
 
-    lines.append("خبرها:")
-    lines += [f"• {title}" for title in news(query)]
-    return action, "\n".join(lines)
+    if vol is not None and week > 0 and vol < 0.7:
+        lines.append("👉 قیمت بالا رفته، ولی خریدار زیادی پشتش نیست")
+    if ccy:
+        share = buy_pressure(ccy)
+        if share is not None:
+            side = ("خریدارها عجول‌ترند" if share > 52 else
+                    "فروشنده‌ها عجول‌ترند" if share < 48 else "متعادل")
+            lines.append(f"فشار خرید: {share:.0f}٪ ({side})")
+
+    # مشکوک: حداقل دو نشانه هم‌زمان
+    signs = [week > 15,
+             change is not None and change > 25,
+             funding is not None and funding > 0.05]
+    suspicious = sum(signs) >= 2
+
+    if ticker in HOLDINGS:
+        tag = "🔻 فروش" if action else "🔵 نگه‌داری"
+    else:
+        tag = "🟢 خرید" if action else "🔴 صبر"
+    detail = action or suspicious or ticker in HOLDINGS
+    if suspicious:
+        lines.insert(1, "⚠️ مشکوک: هجوم خریدارها، احتیاط کنید")
+    if detail:
+        lines.append("خبرها:")
+        lines += [f"• {title}" for title in news(query)]
+    text = "\n".join(lines) if detail else None
+    return action, tag, suspicious, text
 
 
 def send_telegram(blocks):
@@ -195,16 +234,27 @@ def send_telegram(blocks):
 
 def main():
     blocks, any_action = [], False
+    groups = {k: [] for k in ["🟢 خرید", "🔻 فروش", "🔵 نگه‌داری",
+                              "⚠️ مشکوک", "🔴 صبر", "❗ خطا"]}
     for ticker, (name, ccy, query) in ASSETS.items():
         try:
-            action, text = analyze(ticker, name, ccy, query)
+            action, tag, suspicious, text = analyze(ticker, name, ccy, query)
             any_action = any_action or action
+            groups[tag].append(name)
+            if suspicious:
+                groups["⚠️ مشکوک"].append(name)
         except Exception as e:
+            groups["❗ خطا"].append(name)
             text = f"⚠️ {name} | خطا: {e}"
             if ticker in HOLDINGS:
                 text += "\nاین دارایی را دارید؛ دستی بررسی کنید!"
-                any_action = True
-        blocks.append(text)
+        if text:
+            blocks.append(text)
+
+    summary = ["📋 جمع‌بندی امروز"]
+    summary += [f"{k}: {'، '.join(v)}" for k, v in groups.items() if v]
+    summary.append("⏳ نوع روش: میان‌مدت (چند روز تا چند ماه)")
+    blocks.insert(0, "\n".join(summary))
 
     today = pd.Timestamp.now(tz="UTC").date()
     upcoming = [f"• {d}: {t}" for d, t in EVENTS.items()
@@ -212,8 +262,9 @@ def main():
     if upcoming:
         blocks.append("📅 رویدادهای پیش رو:\n" + "\n".join(upcoming))
 
-    title = "🚨 سیگنال معامله" if any_action else "📊 گزارش روزانه (بدون سیگنال)"
-    send_telegram([title] + blocks)
+    if any_action:
+        blocks.insert(0, "🚨 سیگنال معامله")
+    send_telegram(blocks)
 
 
 if __name__ == "__main__":
